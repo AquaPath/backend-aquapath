@@ -15,6 +15,7 @@ from mysql.connector import Error
 from datetime import datetime
 import time
 import json
+import os
 
 # ==================== CONFIGURACIÓN ====================
 
@@ -33,15 +34,20 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Configuración MySQL
+# Configuración MySQL - usa variables de entorno en producción
 DB_CONFIG = {
-    'host': 'localhost',
-    'user': 'root',
-    'password': '',  # Ajustar según tu configuración
-    'database': 'aquapath_db',
+    'host': os.getenv('DB_HOST', 'localhost'),
+    'user': os.getenv('DB_USER', 'root'),
+    'password': os.getenv('DB_PASSWORD', ''),
+    'database': os.getenv('DB_NAME', 'aquapath_db'),
     'charset': 'utf8mb4',
     'use_unicode': True
 }
+
+print(f"🗄️  Configuración BD:")
+print(f"   Host: {DB_CONFIG['host']}")
+print(f"   Database: {DB_CONFIG['database']}")
+print(f"   User: {DB_CONFIG['user']}")
 
 # ==================== MODELOS PYDANTIC ====================
 
