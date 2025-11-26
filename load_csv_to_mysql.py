@@ -12,9 +12,9 @@ from mysql.connector import Error
 # IMPORTANTE: Ajusta estos valores según tu MySQL
 DB_CONFIG = {
     'host': 'localhost',
-    'user': 'root',           # Tu usuario MySQL
-    'password': '',           # Tu contraseña MySQL (vacío si no tiene)
-    'database': 'aquapath_db' # Nombre de tu base de datos
+    'user': 'root',           
+    'password': '',          
+    'database': 'aquapath_db' 
 }
 
 CSV_PATHS = {

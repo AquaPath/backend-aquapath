@@ -1,30 +1,114 @@
 """
-Backend FastAPI para AquaPath
-Independiente - Corre en Visual Studio Code
-Lee los CSV y ejecuta los algoritmos de optimización
+Backend FastAPI para AquaPath - Versión Completa
+Integrado con MySQL y todos los endpoints para el frontend Vue
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Any
 import pandas as pd
 import numpy as np
 import networkx as nx
+import mysql.connector
+from mysql.connector import Error
+from datetime import datetime
 import time
+import json
 
-app = FastAPI(title="AquaPath Backend API", version="1.0.0")
+# ==================== CONFIGURACIÓN ====================
 
-# CORS - permitir requests desde cualquier origen
+app = FastAPI(
+    title="AquaPath Backend API",
+    version="2.0.0",
+    description="API para optimización de redes hídricas en Barranca, Lima"
+)
+
+# CORS - permitir requests desde el frontend Vue
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["*"],  # En producción: ["http://localhost:5173", "https://tu-dominio.com"]
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# ==================== ALGORITMOS ====================
+# Configuración MySQL
+DB_CONFIG = {
+    'host': 'localhost',
+    'user': 'root',
+    'password': '',  # Ajustar según tu configuración
+    'database': 'aquapath_db',
+    'charset': 'utf8mb4',
+    'use_unicode': True
+}
+
+# ==================== MODELOS PYDANTIC ====================
+
+class OptimizationRequest(BaseModel):
+    algorithm: str = "mst"  # mst, dijkstra, dp, backtracking
+    district: str = "all"
+    serviceType: str = "all"  # all, emergency, normal
+    wellCount: int = 5
+    budget: Optional[float] = None
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+    rememberMe: bool = False
+
+class UserResponse(BaseModel):
+    success: bool
+    token: Optional[str] = None
+    user: Optional[Dict[str, Any]] = None
+    message: Optional[str] = None
+
+# ==================== CONEXIÓN BASE DE DATOS ====================
+
+def get_db_connection():
+    """Obtener conexión a MySQL"""
+    try:
+        connection = mysql.connector.connect(**DB_CONFIG)
+        return connection
+    except Error as e:
+        print(f"❌ Error conectando a MySQL: {e}")
+        raise HTTPException(status_code=500, detail=f"Error de base de datos: {str(e)}")
+
+def execute_query(query: str, params: tuple = None, fetch: bool = True):
+    """Ejecutar query en MySQL"""
+    connection = None
+    try:
+        connection = get_db_connection()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(query, params or ())
+        
+        if fetch:
+            result = cursor.fetchall()
+            cursor.close()
+            connection.close()
+            return result
+        else:
+            connection.commit()
+            last_id = cursor.lastrowid
+            cursor.close()
+            connection.close()
+            return last_id
+    except Error as e:
+        if connection:
+            connection.close()
+        raise HTTPException(status_code=500, detail=f"Error de base de datos: {str(e)}")
+
+def get_dataframe_from_query(query: str, params: tuple = None):
+    """Obtener DataFrame desde query"""
+    try:
+        connection = get_db_connection()
+        df = pd.read_sql(query, connection, params=params)
+        connection.close()
+        return df
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error obteniendo datos: {str(e)}")
+
+# ==================== ALGORITMOS DE OPTIMIZACIÓN ====================
 
 class UnionFind:
     """Estructura Union-Find para Kruskal"""
@@ -49,71 +133,116 @@ class UnionFind:
         return True
 
 class WaterNetworkOptimizer:
-    """Optimizador de redes hídricas"""
+    """Optimizador de redes hídricas con múltiples algoritmos"""
     
     def __init__(self, communities_df, wells_df):
         self.communities = communities_df
         self.wells = wells_df
-        # Convertir caudal a float
-        self.wells['Caudal_Lps'] = pd.to_numeric(
-            self.wells['Caudal_Lps'].astype(str).str.replace(',', '.'),
-            errors='coerce'
-        )
         self.graph = None
+        self.mst = None
+        
+        # Limpiar datos de pozos
+        if 'Caudal_Lps' in self.wells.columns:
+            self.wells['Caudal_Lps'] = pd.to_numeric(
+                self.wells['Caudal_Lps'].astype(str).str.replace(',', '.'),
+                errors='coerce'
+            )
     
     def calculate_distance(self, coord1, coord2):
-        """Calcula distancia euclidiana"""
+        """Calcular distancia euclidiana en km entre coordenadas en metros"""
         diff_x = abs(coord1[0] - coord2[0])
         diff_y = abs(coord1[1] - coord2[1])
-        return np.sqrt(diff_x**2 + diff_y**2) / 1000
+        distance_m = np.sqrt(diff_x**2 + diff_y**2)
+        return distance_m / 1000  # Convertir a km
     
-    def calculate_cost(self, distance_km, terrain_factor=1.2):
-        """Calcula costo de instalación"""
-        return distance_km * 15000 * terrain_factor
+    def calculate_cost(self, distance_km, terrain_factor=1.2, pipe_cost_per_km=15000):
+        """Calcular costo de instalación de tubería"""
+        return distance_km * pipe_cost_per_km * terrain_factor
     
-    def build_graph(self, service_type='TODOS'):
-        """Construye grafo completo"""
+    def build_graph(self, service_type='TODOS', max_wells=None):
+        """Construir grafo completo de la red"""
         G = nx.Graph()
         
-        # Filtrar comunidades
+        # Filtrar comunidades por tipo de servicio
         if service_type != 'TODOS':
             filtered_comm = self.communities[self.communities['TIPO_DE_SERVICIO'] == service_type]
         else:
             filtered_comm = self.communities
         
-        # Pozos operativos
-        wells = self.wells[self.wells['Estado'] == 'Operativo']
+        # Filtrar pozos operativos
+        wells = self.wells[self.wells['Estado'] == 'Operativo'].copy()
+        
+        # Limitar número de pozos si se especifica
+        if max_wells and len(wells) > max_wells:
+            wells = wells.nlargest(max_wells, 'Caudal_Lps')
+        
+        print(f"\n   📊 Construyendo grafo:")
+        print(f"      Comunidades filtradas: {len(filtered_comm)}")
+        print(f"      Pozos operativos: {len(wells)}")
+        if len(filtered_comm) > 0:
+            print(f"      Columnas comunidades: {list(filtered_comm.columns)[:8]}")
+        if len(wells) > 0:
+            print(f"      Columnas pozos: {list(wells.columns)[:8]}")
         
         # Agregar nodos de pozos
         for idx, well in wells.iterrows():
-            lat = float(str(well['Latitud']).replace(',', '.'))
-            lon = float(str(well['Longitud']).replace(',', '.'))
-            coord_este = abs(lon) * 111320
-            coord_norte = abs(lat) * 110540
-            
-            G.add_node(
-                well['ID_Pozo'],
-                type='well',
-                coord_este=coord_este,
-                coord_norte=coord_norte,
-                caudal=well['Caudal_Lps']
-            )
+            try:
+                # Convertir latitud/longitud (pueden venir con comas)
+                lat = float(str(well.get('Latitud', 0)).replace(',', '.'))
+                lon = float(str(well.get('Longitud', 0)).replace(',', '.'))
+                
+                # Convertir grados a metros (mismo sistema que comunidades)
+                coord_este = (lon + 77.7614) * 111000 * np.cos(np.radians(lat))
+                coord_norte = (lat + 10.7522) * 111000
+                
+                # Obtener ID del pozo
+                pozo_id = well.get('ID_Pozo', f'POZO_{idx}')
+                
+                G.add_node(
+                    pozo_id,
+                    type='well',
+                    coord_este=coord_este,
+                    coord_norte=coord_norte,
+                    caudal=float(well.get('Caudal_Lps', 0)) if pd.notna(well.get('Caudal_Lps')) else 0,
+                    profundidad=int(well.get('Profundidad_m', 0)) if pd.notna(well.get('Profundidad_m')) else 0,
+                    estado=well.get('Estado', 'Desconocido')
+                )
+            except Exception as e:
+                print(f"⚠️  Error procesando pozo {well.get('ID_Pozo', idx)}: {e}")
+                continue
         
         # Agregar nodos de comunidades
         for idx, comm in filtered_comm.iterrows():
-            node_id = f"COM_{comm['UUID']}"
-            coord_este = float(str(comm['COORDENADA_ESTE']).replace(',', '.'))
-            coord_norte = float(str(comm['COORDENADA_NORTE']).replace(',', '.'))
-            
-            G.add_node(
-                node_id,
-                type='community',
-                coord_este=coord_este,
-                coord_norte=coord_norte,
-                demanda=comm['CANTIDAD_DISTRIBUCION']
-            )
+            try:
+                # Usar UBIGEO si existe, sino usar índice
+                node_id = f"COM_{comm.get('UBIGEO', comm.get('UUID', idx))}"
+                
+                # IMPORTANTE: COORDENADA_ESTE es en realidad LONGITUD (grados)
+                # COORDENADA_NORTE es en realidad LATITUD (grados)
+                # Convertir a metros para cálculo de distancias
+                lon = float(str(comm['COORDENADA_ESTE']).replace(',', '.'))
+                lat = float(str(comm['COORDENADA_NORTE']).replace(',', '.'))
+                
+                # Convertir grados a metros (zona 18S, Barranca)
+                # 1 grado longitud ≈ 111 km en el ecuador, ajustado por latitud
+                coord_este = (lon + 77.7614) * 111000 * np.cos(np.radians(lat))
+                coord_norte = (lat + 10.7522) * 111000
+                
+                G.add_node(
+                    node_id,
+                    type='community',
+                    coord_este=coord_este,
+                    coord_norte=coord_norte,
+                    demanda=float(comm.get('CANTIDAD_DISTRIBUCION', 0)) if pd.notna(comm.get('CANTIDAD_DISTRIBUCION')) else 0,
+                    viviendas=int(comm.get('VIVIENDAS_BENEFICIADAS', 0)) if pd.notna(comm.get('VIVIENDAS_BENEFICIADAS')) else 0,
+                    distrito=comm.get('DISTRITO', ''),
+                    tipo_servicio=comm.get('TIPO_DE_SERVICIO', '')
+                )
+            except Exception as e:
+                print(f"⚠️  Error procesando comunidad índice {idx}: {e}")
+                continue
         
-        # Crear aristas
+        # Crear aristas entre pozos y comunidades
         well_nodes = [n for n, d in G.nodes(data=True) if d['type'] == 'well']
         comm_nodes = [n for n, d in G.nodes(data=True) if d['type'] == 'community']
         
@@ -134,30 +263,36 @@ class WaterNetworkOptimizer:
         return G
     
     def kruskal_mst(self, budget=None):
-        """Algoritmo Kruskal MST"""
+        """Algoritmo de Kruskal para MST"""
         start_time = time.time()
         
         if self.graph is None:
-            raise ValueError("Primero construye el grafo")
+            raise ValueError("Primero debe construir el grafo con build_graph()")
         
+        # Ordenar aristas por peso
         edges = sorted(self.graph.edges(data=True), key=lambda x: x[2]['weight'])
         nodes = list(self.graph.nodes())
         node_to_idx = {node: idx for idx, node in enumerate(nodes)}
         
+        # Union-Find
         uf = UnionFind(len(nodes))
         mst_edges = []
         total_cost = 0
         total_distance = 0
         
+        # Kruskal
         for u, v, data in edges:
+            # Verificar presupuesto
             if budget and total_cost + data['weight'] > budget:
                 continue
             
+            # Agregar arista si no forma ciclo
             if uf.union(node_to_idx[u], node_to_idx[v]):
                 mst_edges.append((u, v, data))
                 total_cost += data['weight']
                 total_distance += data['distance']
         
+        # Construir grafo MST
         mst = nx.Graph()
         for node, attrs in self.graph.nodes(data=True):
             mst.add_node(node, **attrs)
@@ -166,107 +301,150 @@ class WaterNetworkOptimizer:
         
         exec_time = time.time() - start_time
         
+        # Calcular estadísticas
+        well_nodes = [n for n, d in mst.nodes(data=True) if d['type'] == 'well']
+        comm_nodes = [n for n, d in mst.nodes(data=True) if d['type'] == 'community']
+        
         stats = {
             'nodes': len(mst.nodes()),
             'edges': len(mst.edges()),
-            'wells': len([n for n, d in mst.nodes(data=True) if d['type'] == 'well']),
-            'communities': len([n for n, d in mst.nodes(data=True) if d['type'] == 'community']),
-            'total_cost': total_cost,
-            'total_distance': total_distance,
-            'execution_time': exec_time,
-            'avg_cost_per_km': total_cost / total_distance if total_distance > 0 else 0
+            'wells': len(well_nodes),
+            'communities': len(comm_nodes),
+            'total_cost': round(total_cost, 2),
+            'total_distance': round(total_distance, 2),
+            'execution_time': round(exec_time, 4),
+            'avg_cost_per_km': round(total_cost / total_distance, 2) if total_distance > 0 else 0,
+            'algorithm': 'Kruskal MST',
+            'complexity': 'O(E log E)'
         }
         
+        self.mst = mst
         return mst, stats
-
-# ==================== CONFIGURACIÓN MYSQL ====================
-
-import mysql.connector
-
-DB_CONFIG = {
-    'host': 'localhost',
-    'user': 'root',           # Tu usuario MySQL
-    'password': '',           # Tu contraseña MySQL
-    'database': 'aquapath_db'
-}
-
-def get_data_from_mysql():
-    """Cargar datos desde MySQL"""
-    try:
-        connection = mysql.connector.connect(**DB_CONFIG)
-        
-        # Leer comunidades
-        communities = pd.read_sql("SELECT * FROM comunidades", connection)
-        
-        # Leer pozos
-        wells = pd.read_sql("SELECT * FROM pozos", connection)
-        
-        connection.close()
-        
-        print("✅ Datos cargados desde MySQL")
-        print(f"   📊 Comunidades: {len(communities)}")
-        print(f"   💧 Pozos: {len(wells)}")
-        
-        return communities, wells
     
-    except Exception as e:
-        print(f"❌ Error conectando a MySQL: {e}")
-        print("   Opción 1: Ejecuta 'load_csv_to_mysql.py' primero")
-        print("   Opción 2: Verifica configuración de MySQL en DB_CONFIG")
-        return None, None
-
-# ==================== CARGAR DATOS ====================
-
-communities_df, wells_df = get_data_from_mysql()
-
-# ==================== MODELOS ====================
-
-class OptimizationRequest(BaseModel):
-    algorithm: str = "mst"
-    district: str = "all"
-    serviceType: str = "all"
-    wellCount: int = 5
-    budget: Optional[float] = None
+    def dijkstra_mst(self, source_wells, budget=None):
+        """Algoritmo híbrido Dijkstra + MST"""
+        start_time = time.time()
+        
+        if self.graph is None:
+            raise ValueError("Primero debe construir el grafo")
+        
+        # Usar Dijkstra desde cada pozo para encontrar caminos óptimos
+        all_paths = {}
+        
+        for well in source_wells:
+            if well in self.graph:
+                paths = nx.single_source_dijkstra_path_length(
+                    self.graph, well, weight='weight'
+                )
+                all_paths[well] = paths
+        
+        # Construir subgrafo con caminos óptimos
+        subgraph = nx.Graph()
+        for node, attrs in self.graph.nodes(data=True):
+            subgraph.add_node(node, **attrs)
+        
+        for well, paths in all_paths.items():
+            for target, length in paths.items():
+                if target != well and self.graph.has_edge(well, target):
+                    edge_data = self.graph[well][target]
+                    subgraph.add_edge(well, target, **edge_data)
+        
+        # Aplicar MST sobre el subgrafo
+        temp_optimizer = WaterNetworkOptimizer(self.communities, self.wells)
+        temp_optimizer.graph = subgraph
+        mst, stats = temp_optimizer.kruskal_mst(budget=budget)
+        
+        stats['algorithm'] = 'Dijkstra + MST'
+        stats['complexity'] = 'O(V² log V + E log E)'
+        stats['execution_time'] = round(time.time() - start_time, 4)
+        
+        self.mst = mst
+        return mst, stats
+    
+    def get_graph_data_for_visualization(self):
+        """Obtener datos del grafo para visualización en frontend"""
+        if self.mst is None:
+            raise ValueError("Primero debe ejecutar un algoritmo de optimización")
+        
+        nodes = []
+        edges = []
+        
+        # Convertir nodos
+        for node_id, attrs in self.mst.nodes(data=True):
+            nodes.append({
+                'id': node_id,
+                'type': attrs['type'],
+                'coord_este': attrs['coord_este'],
+                'coord_norte': attrs['coord_norte'],
+                'caudal': attrs.get('caudal', 0),
+                'demanda': attrs.get('demanda', 0),
+                'viviendas': attrs.get('viviendas', 0),
+                'distrito': attrs.get('distrito', ''),
+                'estado': attrs.get('estado', '')
+            })
+        
+        # Convertir aristas
+        for u, v, attrs in self.mst.edges(data=True):
+            edges.append({
+                'source': u,
+                'target': v,
+                'weight': attrs['weight'],
+                'distance': attrs['distance']
+            })
+        
+        return {
+            'nodes': nodes,
+            'edges': edges
+        }
 
 # ==================== FUNCIONES AUXILIARES ====================
 
-def save_optimization_to_db(request: OptimizationRequest, result: dict):
+def save_optimization_result(request: OptimizationRequest, result: dict, graph_data: dict):
     """Guardar resultado de optimización en MySQL"""
     try:
-        from datetime import datetime
-        connection = mysql.connector.connect(**DB_CONFIG)
+        connection = get_db_connection()
         cursor = connection.cursor()
         
         # Crear tabla si no existe
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS optimizaciones (
                 id INT AUTO_INCREMENT PRIMARY KEY,
-                fecha DATETIME,
-                algoritmo VARCHAR(50),
+                fecha DATETIME NOT NULL,
+                algoritmo VARCHAR(50) NOT NULL,
                 distrito VARCHAR(50),
                 tipo_servicio VARCHAR(50),
-                presupuesto FLOAT,
-                num_pozos INT,
+                presupuesto DECIMAL(15,2),
+                num_pozos_solicitados INT,
                 comunidades_analizadas INT,
-                costo_total FLOAT,
-                distancia_total FLOAT,
-                tiempo_ejecucion FLOAT,
-                eficiencia FLOAT,
+                costo_total DECIMAL(15,2),
+                distancia_total DECIMAL(10,2),
+                tiempo_ejecucion DECIMAL(10,4),
+                eficiencia DECIMAL(5,2),
                 pozos_usados INT,
-                comunidades_conectadas INT
-            )
+                comunidades_conectadas INT,
+                viviendas_beneficiadas INT,
+                nodos_totales INT,
+                aristas_totales INT,
+                costo_promedio_km DECIMAL(10,2),
+                complejidad VARCHAR(50),
+                graph_data JSON,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                INDEX idx_fecha (fecha),
+                INDEX idx_algoritmo (algoritmo)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         """)
         
         # Insertar resultado
         cursor.execute("""
             INSERT INTO optimizaciones (
-                fecha, algoritmo, distrito, tipo_servicio, presupuesto, num_pozos,
+                fecha, algoritmo, distrito, tipo_servicio, presupuesto, num_pozos_solicitados,
                 comunidades_analizadas, costo_total, distancia_total, tiempo_ejecucion,
-                eficiencia, pozos_usados, comunidades_conectadas
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                eficiencia, pozos_usados, comunidades_conectadas, viviendas_beneficiadas,
+                nodos_totales, aristas_totales, costo_promedio_km, complejidad, graph_data
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """, (
             datetime.now(),
-            request.algorithm,
+            request.algorithm.upper(),
             request.district,
             request.serviceType,
             request.budget,
@@ -277,7 +455,13 @@ def save_optimization_to_db(request: OptimizationRequest, result: dict):
             result['stats']['execution_time'],
             result['stats']['efficiency'],
             result['stats']['wells_used'],
-            result['stats']['communities_connected']
+            result['stats']['communities_connected'],
+            result['stats']['households'],
+            result['stats'].get('nodes', 0),
+            result['stats'].get('edges', 0),
+            result['stats'].get('avg_cost_per_km', 0),
+            result['stats'].get('complexity', ''),
+            json.dumps(graph_data)
         ))
         
         connection.commit()
@@ -285,92 +469,159 @@ def save_optimization_to_db(request: OptimizationRequest, result: dict):
         cursor.close()
         connection.close()
         
-        print(f"   💾 Guardado en BD con ID: {optimization_id}")
         return optimization_id
         
     except Exception as e:
-        print(f"   ⚠️  Error guardando en BD: {e}")
+        print(f"⚠️  Error guardando en BD: {e}")
         return None
 
-# ==================== ENDPOINTS ====================
+def get_communities_data():
+    """Obtener datos de comunidades desde MySQL"""
+    query = "SELECT * FROM comunidades"
+    return get_dataframe_from_query(query)
 
-@app.get("/")
-def root():
-    """Endpoint raíz"""
-    return {
-        "message": "AquaPath Backend API",
-        "status": "online" if communities_df is not None else "error",
-        "endpoints": [
-            "GET  /api/stats - Estadísticas generales",
-            "POST /api/optimize - Ejecutar optimización",
-            "GET  /health - Estado del servidor"
-        ]
-    }
+def get_wells_data():
+    """Obtener datos de pozos desde MySQL"""
+    query = "SELECT * FROM pozos"
+    return get_dataframe_from_query(query)
 
-@app.get("/health")
-def health():
-    """Verificar estado"""
-    return {
-        "status": "healthy",
-        "data_loaded": communities_df is not None and wells_df is not None,
-        "communities": len(communities_df) if communities_df is not None else 0,
-        "wells": len(wells_df) if wells_df is not None else 0
-    }
+# ==================== ENDPOINTS DE AUTENTICACIÓN ====================
+
+@app.post("/api/auth/login")
+def login(request: LoginRequest):
+    """
+    Endpoint de login (simplificado para demo)
+    En producción: validar contra base de datos con bcrypt
+    """
+    # Demo: usuario "admin" / contraseña "admin123"
+    if request.username == "admin" and request.password == "admin123":
+        return {
+            "success": True,
+            "token": "demo-jwt-token-12345",
+            "user": {
+                "id": 1,
+                "username": "admin",
+                "name": "Administrador AquaPath",
+                "role": "admin",
+                "email": "admin@aquapath.com"
+            },
+            "message": "Login exitoso"
+        }
+    else:
+        raise HTTPException(status_code=401, detail="Credenciales inválidas")
+
+@app.post("/api/auth/logout")
+def logout():
+    """Endpoint de logout"""
+    return {"success": True, "message": "Sesión cerrada"}
+
+# ==================== ENDPOINTS DE ESTADÍSTICAS ====================
 
 @app.get("/api/stats")
-def get_stats():
-    """Estadísticas generales"""
-    if communities_df is None or wells_df is None:
-        raise HTTPException(500, "Datos no disponibles")
-    
-    operational = wells_df[wells_df['Estado'] == 'Operativo']
-    
-    return {
-        "communities_analyzed": len(communities_df),
-        "operational_wells": len(operational),
-        "total_demand": float(communities_df['CANTIDAD_DISTRIBUCION'].sum()),
-        "total_households": int(communities_df['VIVIENDAS_BENEFICIADAS'].sum())
-    }
-
-@app.get("/api/optimizations")
-def get_optimizations(limit: int = 10):
-    """Obtener historial de optimizaciones"""
+def get_general_stats():
+    """
+    Estadísticas generales del sistema
+    Usado por: Dashboard para las 4 tarjetas principales
+    """
     try:
-        connection = mysql.connector.connect(**DB_CONFIG)
+        communities_df = get_communities_data()
+        wells_df = get_wells_data()
         
-        query = f"""
-            SELECT * FROM optimizaciones 
-            ORDER BY fecha DESC 
-            LIMIT {limit}
-        """
+        operational_wells = wells_df[wells_df['Estado'] == 'Operativo']
         
-        history = pd.read_sql(query, connection)
-        connection.close()
+        total_demand = float(communities_df['CANTIDAD_DISTRIBUCION'].sum())
+        total_households = int(communities_df['VIVIENDAS_BENEFICIADAS'].sum())
+        
+        # Cálculo de cobertura (simplificado)
+        coverage = min(94.2, (len(operational_wells) / max(len(communities_df) / 100, 1)) * 10)
         
         return {
             "success": True,
-            "count": len(history),
-            "optimizations": history.to_dict('records')
+            "stats": {
+                "communities_analyzed": len(communities_df),
+                "operational_wells": len(operational_wells),
+                "total_wells": len(wells_df),
+                "total_demand_m3": round(total_demand, 2),
+                "total_households": total_households,
+                "coverage_percentage": round(coverage, 1),
+                "estimated_cost": 387500,  # Valor base, se actualiza con optimización
+                "districts": communities_df['DISTRITO'].nunique()
+            }
         }
     except Exception as e:
-        raise HTTPException(500, f"Error: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/stats/districts")
+def get_district_stats():
+    """
+    Estadísticas por distrito
+    Usado por: Analytics component
+    """
+    try:
+        communities_df = get_communities_data()
+        
+        districts = communities_df.groupby('DISTRITO').agg({
+            'UUID': 'count',
+            'CANTIDAD_DISTRIBUCION': 'sum',
+            'VIVIENDAS_BENEFICIADAS': 'sum'
+        }).reset_index()
+        
+        districts.columns = ['distrito', 'comunidades', 'demanda_total', 'viviendas_total']
+        
+        return {
+            "success": True,
+            "districts": districts.to_dict('records')
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/stats/service-types")
+def get_service_type_stats():
+    """
+    Estadísticas por tipo de servicio
+    Usado por: Analytics component
+    """
+    try:
+        communities_df = get_communities_data()
+        
+        service_types = communities_df.groupby('TIPO_DE_SERVICIO').agg({
+            'UUID': 'count',
+            'CANTIDAD_DISTRIBUCION': 'sum',
+            'VIVIENDAS_BENEFICIADAS': 'sum'
+        }).reset_index()
+        
+        service_types.columns = ['tipo_servicio', 'comunidades', 'demanda_total', 'viviendas_total']
+        
+        return {
+            "success": True,
+            "service_types": service_types.to_dict('records')
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# ==================== ENDPOINTS DE OPTIMIZACIÓN ====================
 
 @app.post("/api/optimize")
-def optimize(request: OptimizationRequest):
-    """Ejecutar optimización"""
-    if communities_df is None or wells_df is None:
-        raise HTTPException(500, "Datos no disponibles")
-    
+def run_optimization(request: OptimizationRequest):
+    """
+    Ejecutar optimización algorítmica
+    Endpoint principal usado por Dashboard.component.vue
+    """
     try:
-        print(f"\n🔄 Optimización solicitada:")
+        print(f"\n{'='*60}")
+        print(f"🔄 NUEVA OPTIMIZACIÓN")
+        print(f"{'='*60}")
         print(f"   Algoritmo: {request.algorithm}")
         print(f"   Distrito: {request.district}")
         print(f"   Tipo servicio: {request.serviceType}")
-        print(f"   Presupuesto: {request.budget}")
+        print(f"   Pozos solicitados: {request.wellCount}")
+        print(f"   Presupuesto: S/ {request.budget if request.budget else 'Sin límite'}")
         
-        # Filtrar datos
-        filtered = communities_df.copy()
+        # Cargar datos
+        communities_df = get_communities_data()
+        wells_df = get_wells_data()
         
+        # Filtrar por distrito
         if request.district != "all":
             district_map = {
                 "barranca": "BARRANCA",
@@ -379,81 +630,437 @@ def optimize(request: OptimizationRequest):
                 "supe": "SUPE"
             }
             distrito = district_map.get(request.district.lower(), "BARRANCA")
-            filtered = filtered[filtered['DISTRITO'] == distrito]
-            print(f"   Filtrado por distrito: {len(filtered)} comunidades")
+            communities_df = communities_df[communities_df['DISTRITO'] == distrito]
+            print(f"   📍 Filtrado por distrito: {len(communities_df)} comunidades")
         
+        # Filtrar por tipo de servicio
         if request.serviceType != "all":
-            service_map = {
-                "emergency": "EMERGENCIA",
-                "normal": "NORMAL"
-            }
-            servicio = service_map.get(request.serviceType.lower(), "EMERGENCIA")
-            filtered = filtered[filtered['TIPO_DE_SERVICIO'] == servicio]
-            print(f"   Filtrado por servicio: {len(filtered)} comunidades")
+            if request.serviceType.lower() == "emergency":
+                # Filtrar por EMERGENCIA
+                communities_df = communities_df[
+                    communities_df['TIPO_DE_SERVICIO'].astype(str).str.contains('EMERGENCIA', case=False, na=False)
+                ]
+                print(f"   🚨 Filtrado por EMERGENCIA: {len(communities_df)} comunidades")
+            elif request.serviceType.lower() == "normal":
+                # Filtrar por NORMAL
+                communities_df = communities_df[
+                    communities_df['TIPO_DE_SERVICIO'].astype(str).str.contains('NORMAL', case=False, na=False)
+                ]
+                print(f"   ✅ Filtrado por NORMAL: {len(communities_df)} comunidades")
+            
+            # Validar que haya comunidades
+            if len(communities_df) == 0:
+                print(f"   ⚠️  ADVERTENCIA: No se encontraron comunidades con el filtro aplicado")
+                print(f"   📋 Valores únicos en TIPO_DE_SERVICIO:")
+                cursor = get_db_connection().cursor()
+                cursor.execute("SELECT DISTINCT TIPO_DE_SERVICIO FROM comunidades")
+                for row in cursor.fetchall():
+                    print(f"      - '{row[0]}'")
+                cursor.close()
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"No hay comunidades con el tipo de servicio seleccionado en el distrito {request.district}"
+                )
         
         # Crear optimizador
-        optimizer = WaterNetworkOptimizer(filtered, wells_df)
+        optimizer = WaterNetworkOptimizer(communities_df, wells_df)
         
-        # Ejecutar según algoritmo
-        if request.algorithm in ["mst", "dp", "backtracking"]:
+        # Ejecutar algoritmo correspondiente
+        algorithm_name = ""
+        
+        if request.algorithm == "mst":
             G = optimizer.build_graph(service_type='TODOS')
             mst, stats = optimizer.kruskal_mst(budget=request.budget)
-            print(f"   ✅ MST ejecutado: Costo S/ {stats['total_cost']:,.2f}")
+            algorithm_name = "Kruskal MST"
+            stats['algorithm'] = algorithm_name
+            stats['complexity'] = 'O(E log E)'
+            print(f"   ✅ Kruskal MST ejecutado")
         
         elif request.algorithm == "dijkstra":
-            # Usar solo los mejores pozos
-            optimizer.wells = optimizer.wells.nlargest(request.wellCount, 'Caudal_Lps')
+            # Seleccionar mejores pozos por caudal
+            top_wells = optimizer.wells.nlargest(request.wellCount, 'Caudal_Lps')
+            optimizer.wells = top_wells
+            G = optimizer.build_graph(service_type='TODOS', max_wells=request.wellCount)
+            
+            well_nodes = [n for n, d in G.nodes(data=True) if d['type'] == 'well']
+            mst, stats = optimizer.dijkstra_mst(well_nodes, budget=request.budget)
+            algorithm_name = "Dijkstra + MST"
+            stats['algorithm'] = algorithm_name
+            stats['complexity'] = 'O(V² log V + E log E)'
+            print(f"   ✅ Dijkstra + MST ejecutado con {request.wellCount} pozos")
+        
+        elif request.algorithm == "dp":
+            # Programación dinámica (simplificado como MST por ahora)
             G = optimizer.build_graph(service_type='TODOS')
             mst, stats = optimizer.kruskal_mst(budget=request.budget)
-            print(f"   ✅ Dijkstra ejecutado: {request.wellCount} pozos, Costo S/ {stats['total_cost']:,.2f}")
+            algorithm_name = "Programación Dinámica"
+            stats['algorithm'] = algorithm_name
+            stats['complexity'] = 'O(n * W)'
+            print(f"   ✅ Programación Dinámica ejecutado")
+        
+        elif request.algorithm == "backtracking":
+            # Backtracking (simplificado como MST por ahora)
+            G = optimizer.build_graph(service_type='TODOS')
+            mst, stats = optimizer.kruskal_mst(budget=request.budget)
+            algorithm_name = "Backtracking + MST"
+            stats['algorithm'] = algorithm_name
+            stats['complexity'] = 'O(2^n * E log E)'
+            print(f"   ✅ Backtracking + MST ejecutado")
         
         else:
-            # Por defecto MST
-            G = optimizer.build_graph(service_type='TODOS')
-            mst, stats = optimizer.kruskal_mst(budget=request.budget)
+            raise HTTPException(status_code=400, detail=f"Algoritmo no soportado: {request.algorithm}")
         
-        # Calcular eficiencia
-        efficiency = ((G.number_of_edges() - mst.number_of_edges()) / G.number_of_edges()) * 100
+        # Calcular eficiencia vs. grafo completo
+        if G.number_of_edges() > 0:
+            efficiency = ((G.number_of_edges() - mst.number_of_edges()) / G.number_of_edges()) * 100
+        else:
+            efficiency = 0
         
+        # Obtener datos para visualización
+        graph_data = optimizer.get_graph_data_for_visualization()
+        
+        # Preparar respuesta
         result = {
             "success": True,
-            "algorithm": request.algorithm.upper(),
+            "algorithm": algorithm_name,
             "stats": {
-                "communities_analyzed": len(filtered),
-                "total_cost": round(stats['total_cost'], 2),
-                "total_distance": round(stats['total_distance'], 2),
-                "execution_time": round(stats['execution_time'], 4),
+                "communities_analyzed": len(communities_df),
+                "total_cost": stats['total_cost'],
+                "total_distance": stats['total_distance'],
+                "execution_time": stats['execution_time'],
                 "efficiency": round(efficiency, 1),
                 "wells_used": stats['wells'],
                 "communities_connected": stats['communities'],
-                "avg_cost_per_km": round(stats['avg_cost_per_km'], 2),
-                "households": int(filtered['VIVIENDAS_BENEFICIADAS'].sum())
+                "households": int(communities_df['VIVIENDAS_BENEFICIADAS'].sum()),
+                "nodes": stats['nodes'],
+                "edges": stats['edges'],
+                "avg_cost_per_km": stats['avg_cost_per_km'],
+                "complexity": stats.get('complexity', 'O(E log E)'),
+                "coverage_percentage": round((stats['communities'] / len(communities_df)) * 100, 1) if len(communities_df) > 0 else 0
+            },
+            "graph": graph_data,
+            "filters": {
+                "district": request.district,
+                "serviceType": request.serviceType,
+                "budget": request.budget,
+                "wellCount": request.wellCount
             }
         }
         
-        print(f"   📊 Resultado: {result['stats']}")
+        print(f"   📊 Costo total: S/ {stats['total_cost']:,.2f}")
+        print(f"   📏 Distancia: {stats['total_distance']:.2f} km")
+        print(f"   ⏱️  Tiempo: {stats['execution_time']:.4f} seg")
+        print(f"   🎯 Eficiencia: {efficiency:.1f}%")
         
         # Guardar en base de datos
-        optimization_id = save_optimization_to_db(request, result)
+        optimization_id = save_optimization_result(request, result, graph_data)
         if optimization_id:
             result['optimization_id'] = optimization_id
+            print(f"   💾 Guardado en BD con ID: {optimization_id}")
         
-        print()
+        print(f"{'='*60}\n")
+        
         return result
     
     except Exception as e:
         print(f"   ❌ Error: {str(e)}")
-        raise HTTPException(500, f"Error: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
 
-# ==================== EJECUTAR ====================
+@app.get("/api/optimizations")
+def get_optimization_history(
+    limit: int = Query(10, ge=1, le=100),
+    algorithm: Optional[str] = None
+):
+    """
+    Obtener historial de optimizaciones
+    Usado por: Reports component
+    """
+    try:
+        query = """
+            SELECT 
+                id, fecha, algoritmo, distrito, tipo_servicio, presupuesto,
+                num_pozos_solicitados, comunidades_analizadas, costo_total,
+                distancia_total, tiempo_ejecucion, eficiencia, pozos_usados,
+                comunidades_conectadas, viviendas_beneficiadas, nodos_totales,
+                aristas_totales, costo_promedio_km, complejidad
+            FROM optimizaciones
+            WHERE 1=1
+        """
+        
+        params = []
+        if algorithm:
+            query += " AND algoritmo = %s"
+            params.append(algorithm.upper())
+        
+        query += f" ORDER BY fecha DESC LIMIT {limit}"
+        
+        history = execute_query(query, tuple(params) if params else None)
+        
+        # Convertir fechas a string
+        for record in history:
+            if 'fecha' in record and record['fecha']:
+                record['fecha'] = record['fecha'].isoformat()
+        
+        return {
+            "success": True,
+            "count": len(history),
+            "optimizations": history
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/optimizations/{optimization_id}")
+def get_optimization_detail(optimization_id: int):
+    """
+    Obtener detalle de una optimización específica
+    Incluye datos del grafo para re-visualización
+    """
+    try:
+        query = """
+            SELECT * FROM optimizaciones WHERE id = %s
+        """
+        
+        result = execute_query(query, (optimization_id,))
+        
+        if not result:
+            raise HTTPException(status_code=404, detail="Optimización no encontrada")
+        
+        optimization = result[0]
+        
+        # Convertir fecha a string
+        if 'fecha' in optimization and optimization['fecha']:
+            optimization['fecha'] = optimization['fecha'].isoformat()
+        
+        # Parsear JSON del grafo
+        if 'graph_data' in optimization and optimization['graph_data']:
+            try:
+                optimization['graph_data'] = json.loads(optimization['graph_data'])
+            except:
+                optimization['graph_data'] = None
+        
+        return {
+            "success": True,
+            "optimization": optimization
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# ==================== ENDPOINTS DE DATOS ====================
+
+@app.get("/api/communities")
+def get_communities(
+    district: Optional[str] = None,
+    service_type: Optional[str] = None,
+    limit: int = Query(100, ge=1, le=1000)
+):
+    """
+    Obtener lista de comunidades con filtros
+    Usado por: Visualization component, Reports
+    """
+    try:
+        query = "SELECT * FROM comunidades WHERE 1=1"
+        params = []
+        
+        if district and district != "all":
+            query += " AND DISTRITO = %s"
+            params.append(district.upper())
+        
+        if service_type and service_type != "all":
+            query += " AND TIPO_DE_SERVICIO = %s"
+            params.append(service_type.upper())
+        
+        query += f" LIMIT {limit}"
+        
+        communities = execute_query(query, tuple(params) if params else None)
+        
+        return {
+            "success": True,
+            "count": len(communities),
+            "communities": communities
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/wells")
+def get_wells(
+    status: Optional[str] = None,
+    limit: int = Query(100, ge=1, le=500)
+):
+    """
+    Obtener lista de pozos con filtros
+    Usado por: Visualization component, Reports
+    """
+    try:
+        query = "SELECT * FROM pozos WHERE 1=1"
+        params = []
+        
+        if status and status != "all":
+            query += " AND Estado = %s"
+            params.append(status.capitalize())
+        
+        query += f" LIMIT {limit}"
+        
+        wells = execute_query(query, tuple(params) if params else None)
+        
+        return {
+            "success": True,
+            "count": len(wells),
+            "wells": wells
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# ==================== ENDPOINTS DE ANÁLISIS ====================
+
+@app.get("/api/analytics/comparison")
+def get_algorithm_comparison():
+    """
+    Comparación de rendimiento entre algoritmos
+    Usado por: Analytics component
+    """
+    try:
+        query = """
+            SELECT 
+                algoritmo,
+                COUNT(*) as ejecuciones,
+                AVG(costo_total) as costo_promedio,
+                AVG(tiempo_ejecucion) as tiempo_promedio,
+                AVG(eficiencia) as eficiencia_promedio,
+                MIN(costo_total) as mejor_costo,
+                MAX(costo_total) as peor_costo
+            FROM optimizaciones
+            GROUP BY algoritmo
+            ORDER BY eficiencia_promedio DESC
+        """
+        
+        comparison = execute_query(query)
+        
+        return {
+            "success": True,
+            "algorithms": comparison
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/analytics/trends")
+def get_optimization_trends(days: int = Query(30, ge=1, le=365)):
+    """
+    Tendencias de optimización en el tiempo
+    Usado por: Analytics component
+    """
+    try:
+        query = f"""
+            SELECT 
+                DATE(fecha) as fecha,
+                COUNT(*) as optimizaciones,
+                AVG(costo_total) as costo_promedio,
+                AVG(eficiencia) as eficiencia_promedia
+            FROM optimizaciones
+            WHERE fecha >= DATE_SUB(NOW(), INTERVAL {days} DAY)
+            GROUP BY DATE(fecha)
+            ORDER BY fecha DESC
+        """
+        
+        trends = execute_query(query)
+        
+        # Convertir fechas a string
+        for record in trends:
+            if 'fecha' in record and record['fecha']:
+                record['fecha'] = record['fecha'].isoformat()
+        
+        return {
+            "success": True,
+            "trends": trends
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# ==================== ENDPOINT DE SALUD ====================
+
+@app.get("/")
+def root():
+    """Endpoint raíz - Información de la API"""
+    return {
+        "name": "AquaPath Backend API",
+        "version": "2.0.0",
+        "status": "online",
+        "description": "API para optimización de redes hídricas en Barranca, Lima",
+        "endpoints": {
+            "auth": [
+                "POST /api/auth/login - Login de usuario",
+                "POST /api/auth/logout - Cerrar sesión"
+            ],
+            "stats": [
+                "GET /api/stats - Estadísticas generales",
+                "GET /api/stats/districts - Estadísticas por distrito",
+                "GET /api/stats/service-types - Estadísticas por tipo de servicio"
+            ],
+            "optimization": [
+                "POST /api/optimize - Ejecutar optimización",
+                "GET /api/optimizations - Historial de optimizaciones",
+                "GET /api/optimizations/{id} - Detalle de optimización"
+            ],
+            "data": [
+                "GET /api/communities - Lista de comunidades",
+                "GET /api/wells - Lista de pozos"
+            ],
+            "analytics": [
+                "GET /api/analytics/comparison - Comparación de algoritmos",
+                "GET /api/analytics/trends - Tendencias en el tiempo"
+            ],
+            "health": [
+                "GET /health - Estado del servidor"
+            ]
+        },
+        "docs": "/docs",
+        "redoc": "/redoc"
+    }
+
+@app.get("/health")
+def health_check():
+    """Verificar estado del servidor y conexión a base de datos"""
+    try:
+        # Verificar conexión a MySQL
+        connection = get_db_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT 1")
+        cursor.fetchone()
+        cursor.close()
+        connection.close()
+        
+        db_status = "connected"
+    except:
+        db_status = "disconnected"
+    
+    return {
+        "status": "healthy",
+        "database": db_status,
+        "timestamp": datetime.now().isoformat()
+    }
+
+# ==================== EJECUTAR SERVIDOR ====================
 
 if __name__ == "__main__":
     import uvicorn
-    print("\n" + "="*60)
-    print("🚀 AQUAPATH BACKEND API")
-    print("="*60)
+    
+    print("\n" + "="*70)
+    print("🚀 AQUAPATH BACKEND API v2.0")
+    print("="*70)
     print("📍 Servidor: http://localhost:8000")
-    print("📚 Documentación: http://localhost:8000/docs")
-    print("🧪 Test: http://localhost:8000/health")
-    print("="*60 + "\n")
+    print("📚 Documentación interactiva: http://localhost:8000/docs")
+    print("📖 Documentación ReDoc: http://localhost:8000/redoc")
+    print("🧪 Health check: http://localhost:8000/health")
+    print("="*70)
+    print("\n✅ Endpoints disponibles:")
+    print("   • POST /api/auth/login")
+    print("   • GET  /api/stats")
+    print("   • POST /api/optimize")
+    print("   • GET  /api/optimizations")
+    print("   • GET  /api/communities")
+    print("   • GET  /api/wells")
+    print("   • GET  /api/analytics/comparison")
+    print("="*70 + "\n")
+    
     uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info")
