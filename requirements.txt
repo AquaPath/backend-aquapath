@@ -1,0 +1,22 @@
+# Requirements para AquaPath Backend API
+# Instalar con: pip install -r requirements.txt
+
+# Framework web
+fastapi==0.115.5
+uvicorn[standard]==0.32.1
+pydantic==2.10.3
+
+# Base de datos
+mysql-connector-python==9.1.0
+
+# Procesamiento de datos
+pandas==2.2.3
+numpy==2.2.0
+
+# Algoritmos de grafos
+networkx==3.4.2
+
+# Utilidades
+python-multipart==0.0.20
+python-jose[cryptography]==3.3.0  # Para JWT (opcional)
+passlib[bcrypt]==1.7.4  # Para hash de contraseñas (opcional)v
