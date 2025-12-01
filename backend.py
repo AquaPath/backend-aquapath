@@ -17,6 +17,8 @@ import time
 import json
 import os
 
+
+
 # ==================== CONFIGURACIÓN ====================
 
 app = FastAPI(
@@ -137,6 +139,178 @@ class UnionFind:
         if self.rank[px] == self.rank[py]:
             self.rank[px] += 1
         return True
+
+class BellmanFordOptimizer:
+    """Implementacion de Bellman-Ford con Programacion Dinamica"""
+    
+    def __init__(self, graph):
+        self.graph = graph
+        self.nodes = list(graph.nodes())
+        self.node_to_idx = {node: idx for idx, node in enumerate(self.nodes)}
+        self.num_nodes = len(self.nodes)
+    
+    def bellman_ford_single_source(self, source, budget=None):
+        """Ejecutar Bellman-Ford desde un nodo origen usando Programacion Dinamica"""
+        INF = float('inf')
+        distances = {node: INF for node in self.nodes}
+        distances[source] = 0
+        predecessors = {node: None for node in self.nodes}
+        
+        for iteration in range(self.num_nodes - 1):
+            updated = False
+            
+            for u, v, data in self.graph.edges(data=True):
+                weight = data.get('weight', 0)
+                
+                if budget and distances[u] + weight > budget:
+                    continue
+                
+                if distances[u] + weight < distances[v]:
+                    distances[v] = distances[u] + weight
+                    predecessors[v] = u
+                    updated = True
+                
+                if distances[v] + weight < distances[u]:
+                    distances[u] = distances[v] + weight
+                    predecessors[u] = v
+                    updated = True
+            
+            if not updated:
+                break
+        
+        return distances, predecessors
+    
+    def reconstruct_path(self, predecessors, source, target):
+        """Reconstruir camino desde source a target"""
+        if predecessors[target] is None and target != source:
+            return None
+        
+        path = []
+        current = target
+        
+        while current is not None:
+            path.append(current)
+            current = predecessors[current]
+        
+        path.reverse()
+        return path if path[0] == source else None
+    
+    def multi_source_bellman_ford(self, sources, budget=None):
+        """Ejecutar Bellman-Ford desde multiples pozos y combinar resultados"""
+        start_time = time.time()
+        
+        best_connections = {}
+        all_paths = {}
+        
+        for source in sources:
+            if source not in self.graph:
+                continue
+            
+            distances, predecessors = self.bellman_ford_single_source(source, budget)
+            all_paths[source] = (distances, predecessors)
+            
+            for node in self.nodes:
+                if node == source:
+                    continue
+                
+                dist = distances[node]
+                
+                if dist == float('inf'):
+                    continue
+                
+                if (node not in best_connections or dist < best_connections[node][1]):
+                    best_connections[node] = (source, dist, predecessors[node])
+        
+        distribution_tree = nx.Graph()
+        
+        for node, attrs in self.graph.nodes(data=True):
+            distribution_tree.add_node(node, **attrs)
+        
+        total_cost = 0
+        total_distance = 0
+        edges_added = set()
+        
+        for node, (source, dist, pred) in best_connections.items():
+            if pred is None:
+                continue
+            
+            path = self.reconstruct_path(all_paths[source][1], source, node)
+            
+            if path is None:
+                continue
+            
+            for i in range(len(path) - 1):
+                u, v = path[i], path[i + 1]
+                
+                edge_key = tuple(sorted([u, v]))
+                if edge_key in edges_added:
+                    continue
+                
+                if self.graph.has_edge(u, v):
+                    edge_data = self.graph[u][v]
+                    distribution_tree.add_edge(u, v, **edge_data)
+                    edges_added.add(edge_key)
+                    
+                    total_cost += edge_data.get('weight', 0)
+                    total_distance += edge_data.get('distance', 0)
+        
+        if budget and total_cost > budget:
+            distribution_tree, total_cost, total_distance = self._prune_to_budget(
+                distribution_tree, budget
+            )
+        
+        exec_time = time.time() - start_time
+        
+        well_nodes = [n for n, d in distribution_tree.nodes(data=True) if d.get('type') == 'well']
+        comm_nodes = [n for n, d in distribution_tree.nodes(data=True) if d.get('type') == 'community']
+        
+        stats = {
+            'nodes': distribution_tree.number_of_nodes(),
+            'edges': distribution_tree.number_of_edges(),
+            'wells': len(well_nodes),
+            'communities': len(comm_nodes),
+            'total_cost': round(total_cost, 2),
+            'total_distance': round(total_distance, 2),
+            'execution_time': round(exec_time, 4),
+            'avg_cost_per_km': round(total_cost / total_distance, 2) if total_distance > 0 else 0,
+            'algorithm': 'Bellman-Ford (Programacion Dinamica)',
+            'complexity': 'O(V * E)',
+            'iterations': len(sources) * (self.num_nodes - 1)
+        }
+        
+        return distribution_tree, stats
+    
+    def _prune_to_budget(self, graph, budget):
+        """Podar aristas mas caras hasta cumplir con presupuesto"""
+        edges = sorted(
+            graph.edges(data=True),
+            key=lambda x: x[2].get('weight', 0),
+            reverse=True
+        )
+        
+        total_cost = sum(e[2].get('weight', 0) for e in graph.edges(data=True))
+        total_distance = sum(e[2].get('distance', 0) for e in graph.edges(data=True))
+        
+        pruned = graph.copy()
+        
+        for u, v, data in edges:
+            if total_cost <= budget:
+                break
+            
+            pruned.remove_edge(u, v)
+            
+            u_type = pruned.nodes[u].get('type')
+            v_type = pruned.nodes[v].get('type')
+            
+            if u_type == 'well' or v_type == 'well':
+                if not nx.is_connected(pruned):
+                    pruned.add_edge(u, v, **data)
+                    continue
+            
+            total_cost -= data.get('weight', 0)
+            total_distance -= data.get('distance', 0)
+        
+        return pruned, total_cost, total_distance
 
 class WaterNetworkOptimizer:
     """Optimizador de redes hídricas con múltiples algoritmos"""
@@ -696,13 +870,26 @@ def run_optimization(request: OptimizationRequest):
             print(f"   ✅ Dijkstra + MST ejecutado con {request.wellCount} pozos")
         
         elif request.algorithm == "dp":
-            # Programación dinámica (simplificado como MST por ahora)
-            G = optimizer.build_graph(service_type='TODOS')
-            mst, stats = optimizer.kruskal_mst(budget=request.budget)
-            algorithm_name = "Programación Dinámica"
+            G = optimizer.build_graph(service_type='TODOS', max_wells=request.wellCount)
+            
+            well_nodes = [n for n, d in G.nodes(data=True) if d.get('type') == 'well']
+            
+            if request.wellCount and len(well_nodes) > request.wellCount:
+                wells_with_caudal = [(n, G.nodes[n].get('caudal', 0)) for n in well_nodes]
+                wells_with_caudal.sort(key=lambda x: x[1], reverse=True)
+                well_nodes = [w[0] for w in wells_with_caudal[:request.wellCount]]
+            
+            bf_optimizer = BellmanFordOptimizer(G)
+            mst, stats = bf_optimizer.multi_source_bellman_ford(
+                sources=well_nodes,
+                budget=request.budget
+            )
+            
+            algorithm_name = "Bellman-Ford (Programacion Dinamica)"
             stats['algorithm'] = algorithm_name
-            stats['complexity'] = 'O(n * W)'
-            print(f"   ✅ Programación Dinámica ejecutado")
+            stats['complexity'] = 'O(V * E)'
+            optimizer.mst = mst
+            print(f"   Bellman-Ford ejecutado")
         
         elif request.algorithm == "backtracking":
             # Backtracking (simplificado como MST por ahora)
@@ -1045,6 +1232,7 @@ def health_check():
         "database": db_status,
         "timestamp": datetime.now().isoformat()
     }
+    
 
 # ==================== EJECUTAR SERVIDOR ====================
 
